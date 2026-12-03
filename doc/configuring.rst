@@ -350,7 +350,7 @@ the interconnection network. The TCP transport is the lower performing of the tw
 agents, but still useful for many applications.
 
 Dragon also includes a "High Speed Transport Agent (HSTA)", which supports UCX for Infiniband networks and OpenFabrics
-Interface (OFI) for HPE Slingshot and RoCE RDMA. However, Dragon can only use these networks if its environment is properly configured.
+Interface (OFI) for HPE Slingshot and RoCE RDMA. UCX can also be used on RoCE networks, see :ref:`hsta-ucx-roce`. However, Dragon can only use these networks if its environment is properly configured.
 
 To configure the transport agent run `dragon-config` with the appropriate arguments. While Dragon will fall
 back to the TCP agent, if `dragon-config` is not run, an annoying message about configuring the transport agent will be
@@ -393,6 +393,104 @@ directions above and run the `dragon-config` command to silence it with:
     dragon-config add --tcp-runtime=True
 
 For help without referring to this README.md, you can always use `dragon-config --help`.
+
+
+.. _hsta-ucx-roce:
+
+Using HSTA with UCX on RoCE Networks
+====================================
+
+HSTA's UCX backend also works on RoCE v2 Ethernet fabrics, not only on Infiniband. This section walks through a
+configuration that was verified with Dragon 0.15.0 and UCX 1.22 on a cluster whose compute nodes each have eight
+AMD Pollara 400GbE NICs: network interfaces ``ai0`` to ``ai7``, which appear as the RDMA devices ``ionic_0`` to
+``ionic_7``. The same steps should apply to other RoCE NICs after substituting the interface and device names.
+
+**1. Register the UCX library on every node.** `dragon-config` stores its settings inside the installed Dragon
+package. If the Python environment is on a shared filesystem, running it once is enough. If each node has its own copy
+of the environment (for example one unpacked to node-local storage at the start of a job), run it on every node:
+
+.. code-block:: console
+
+    srun -N $SLURM_JOB_NUM_NODES --ntasks-per-node=1 dragon-config add --ucx-runtime-lib=/path/to/ucx/lib
+
+**2. Find the RDMA device and port that belong to the interface you want to use.**
+
+.. code-block:: console
+
+    $ rdma link show
+    link ionic_0/1 state ACTIVE physical_state LINK_UP netdev ai0
+    link ionic_1/1 state ACTIVE physical_state LINK_UP netdev ai1
+    ...
+
+**3. Tell UCX which device and transports to use, and start Dragon with HSTA on the matching interface.** HSTA reads
+the standard ``UCX_*`` environment variables.
+
+.. code-block:: console
+
+    # Drop UCX settings inherited from the login environment or from an MPI module.
+    for v in $(env | grep -oE '^UCX_[A-Z_0-9]+'); do unset $v; done
+
+    export UCX_NET_DEVICES=ionic_0:1    # <RDMA device>:<port> of the interface given to --network-prefix
+    export UCX_TLS=rc,ud                # optional: reliable-connected verbs for data, ud for connection set-up
+
+    dragon -w slurm -t hsta --network-prefix '^ai0$' my_program.py
+
+Things to know about these settings:
+
+* ``UCX_NET_DEVICES`` is the setting that matters. Without it UCX spreads the traffic over every RDMA device of the
+  node, and in the measurements below listing more than one device lowered the throughput of large messages.
+  Starting one HSTA agent per NIC with ``--network-prefix '^ai\d+$'`` works, but every agent reads the same
+  ``UCX_NET_DEVICES``, so they all share the listed device.
+* ``UCX_TLS`` can be left unset; UCX then picks ``rc_verbs`` on its own. If you do set it, include ``ud`` next to
+  ``rc``: UCX needs it as the auxiliary transport that sets up ``rc`` connections. With ``UCX_TLS=rc_verbs`` alone, UCX
+  reports ``no auxiliary transport ... Unsupported operation``, HSTA logs ``DragonFabric error: failed to create
+  endpoint`` and the runtime stops with ``Abnormal exit detected``.
+* Keep ``tcp`` out of ``UCX_TLS`` if the payload has to travel as RDMA, and do not rely on UCX settings exported by an
+  MPI module. With a transport list that also allowed ``tcp``, part of the payload was carried by the kernel network
+  stack, without a warning from Dragon.
+* UCX normally finds the RoCE v2 GID of the device by itself. If it does not, set ``UCX_IB_GID_INDEX`` to the index
+  whose entry in ``/sys/class/infiniband/<device>/ports/<port>/gids/`` holds the interface's routable address.
+* HSTA always starts a TCP agent for control traffic and brings up the UCX data agent afterwards. The first
+  messages between two nodes can therefore travel over TCP: in repeated runs of the test below, between none and
+  about 13 MiB of the first cross-node traffic showed up in the Ethernet counters before RDMA took over.
+
+Cross-node throughput of 200 messages of 4 MiB through a ``multiprocessing.Queue`` (under Dragon) between two nodes, for
+orientation only:
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``--network-prefix``
+     - ``UCX_NET_DEVICES``
+     - MiB/s
+   * - (TCP transport agent)
+     - n/a
+     - 220
+   * - ``^ai0$``
+     - ``ionic_0:1``
+     - 1400
+   * - ``^ai0$``
+     - ``ionic_0:1,ionic_1:1``
+     - 910
+   * - ``^ai0$``
+     - ``ionic_0:1,...,ionic_7:1``
+     - 280
+   * - ``^ai\d+$``
+     - ``ionic_0:1``
+     - 890
+
+**4. Check that the payload really is RDMA.** RoCE traffic bypasses the kernel network stack, so it does not show up in
+the interface's Ethernet counters; it has its own counters on the RDMA device. Read both before and after a run:
+
+.. code-block:: console
+
+    $ rdma statistic show link ionic_0/1 | tr ' ' '\n' | grep -A1 tx_rdma_ucast_bytes
+    $ cat /sys/class/net/ai0/statistics/tx_bytes
+
+If the transfer went over RDMA, ``tx_rdma_ucast_bytes`` grows by the payload size and the interface's ``tx_bytes``
+barely moves. If the interface's ``tx_bytes`` grows by the payload size instead, the data went over TCP. UCX can also
+report what it selected: with ``UCX_LOG_LEVEL=info`` and ``UCX_LOG_FILE=ucx-%h-%p.log``, the log of each HSTA agent
+contains a line such as ``inter-node cfg#1 tag(rc_verbs/ionic_0:1)``.
 
 
 .. _hsta-tuning:
